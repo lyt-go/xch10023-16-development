@@ -15,6 +15,10 @@ class Store:
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.active = ContextVar("workbench_transaction", default=None)
+        self.initialize()
+
+    def initialize(self):
+        """Create the module table and make sure every seeded module exists."""
         with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
@@ -32,16 +36,30 @@ class Store:
 
     @contextmanager
     def edit(self, module):
+        """Edit one module; the yielded list is the live record list."""
+        with self.edit_many(module) as records:
+            yield records[module]
+
+    @contextmanager
+    def edit_many(self, *modules):
+        """Edit several modules in one write transaction.
+
+        Nothing is persisted unless the whole block succeeds, so callers can
+        publish an endpoint and its styles as a single unit.  ``store.rows``
+        keeps reading from the transaction snapshot for every listed module.
+        """
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            records = {module: self.read(db, module) for module in modules}
+            token = self.active.set((db, records))
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield records
+                for module, rows in records.items():
+                    db.execute(
+                        "INSERT INTO modules(name, records) VALUES (?,?) "
+                        "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                        (module, json.dumps(rows, ensure_ascii=False)),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -58,8 +76,10 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, records = active
+            if module in records:
+                return records[module]
+            return self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
